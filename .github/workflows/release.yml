@@ -1,0 +1,95 @@
+name: Release Fagent
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Test and build Windows x64
+    runs-on: windows-latest
+    steps:
+      - name: Check out release commit
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked --target x86_64-pc-windows-msvc
+
+      - name: Build release
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Package executable and config template
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item -LiteralPath fagent.example.yaml -Destination dist/fagent.yaml
+          Compress-Archive -LiteralPath target/x86_64-pc-windows-msvc/release/fagent.exe, dist/fagent.yaml -DestinationPath dist/fagent-windows-x64.zip
+
+      - name: Upload release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-release
+          path: dist/fagent-windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.sha }}
+      cancel-in-progress: false
+    steps:
+      - name: Check out release commit
+        uses: actions/checkout@v5
+
+      - name: Download release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-x64-release
+          path: dist
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="main-$GITHUB_SHA"
+          asset="dist/fagent-windows-x64.zip"
+
+          # Tag the commit that was built, even if main has advanced.
+          git push origin "$GITHUB_SHA:refs/tags/$tag"
+
+          if draft="$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [[ "$draft" == "false" ]]; then
+              echo "Release $tag is already published."
+              exit 0
+            fi
+          else
+            gh release create "$tag" --verify-tag --draft --generate-notes \
+              --title "Fagent main ${GITHUB_SHA:0:12}"
+          fi
+
+          gh release upload "$tag" "$asset" --clobber
+          gh release edit "$tag" --draft=false

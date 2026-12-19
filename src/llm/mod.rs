@@ -2,6 +2,7 @@ mod anthropic;
 mod gemini;
 mod ollama;
 mod openai;
+mod router;
 
 use async_trait::async_trait;
 
@@ -14,6 +15,7 @@ pub use anthropic::AnthropicProvider;
 pub use gemini::GeminiProvider;
 pub use ollama::OllamaProvider;
 pub use openai::OpenAiProvider;
+pub use router::build_routed_provider;
 
 #[derive(Debug, Clone)]
 pub struct PlanRequest {
@@ -117,11 +119,12 @@ pub enum LlmResponse {
 pub fn stage_tool_spec() -> ToolSpec {
     ToolSpec {
         name: "execute_stage".into(),
-        description: "Submit one coherent, ordered filesystem stage for approval and execution. Use discovery tools first when information is missing. Do not submit a stage until its actions are complete and internally consistent.".into(),
+        description: "Submit one ordered filesystem stage for approval. Use the supplied workspace snapshot and inspect further only when needed. Set completes_goal when successful execution would finish the entire task.".into(),
         parameters: serde_json::json!({
             "type":"object", "required":["name", "objective", "actions"],
             "properties": {
                 "name":{"type":"string"}, "objective":{"type":"string"},
+                "completes_goal":{"type":"boolean"},
                 "actions":{"type":"array", "minItems":1, "items":{"type":"object", "required":["kind"], "properties":{
                     "kind":{"type":"string","enum":["create_dir","create_file","move_file","rename_path","zip_path","unzip_archive","delete_path"]},
                     "source":{"type":"string"}, "destination":{"type":"string"}, "content":{"type":"string"}, "rationale":{"type":"string"}
@@ -135,12 +138,21 @@ pub(crate) fn openai_messages(messages: &[Message]) -> Vec<serde_json::Value> {
         .iter()
         .map(|m| {
             if m.role == "tool" {
-                serde_json::json!({"role":"tool","name":m.tool_name,"content":m.content})
+                serde_json::json!({"role":"user","content":observation_text(m)})
             } else {
                 serde_json::json!({"role":m.role,"content":m.content})
             }
         })
         .collect()
+}
+
+pub(crate) fn observation_text(message: &Message) -> String {
+    format!(
+        "Tool result for {} (is_error={}):\n{}",
+        message.tool_name.as_deref().unwrap_or("tool"),
+        message.is_error,
+        message.content
+    )
 }
 pub(crate) fn parse_openai_response(value: &serde_json::Value) -> Result<LlmResponse> {
     let m = value
@@ -166,9 +178,13 @@ pub(crate) fn parse_openai_response(value: &serde_json::Value) -> Result<LlmResp
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| FagentError::Provider("tool call is missing name".into()))?
                         .into(),
-                    params: serde_json::from_str(
-                        f.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}"),
-                    )?,
+                    params: match f.get("arguments") {
+                        Some(serde_json::Value::String(arguments)) => {
+                            serde_json::from_str(arguments)?
+                        }
+                        Some(value) => value.clone(),
+                        None => serde_json::json!({}),
+                    },
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -183,34 +199,36 @@ pub(crate) fn parse_openai_response(value: &serde_json::Value) -> Result<LlmResp
 }
 
 pub fn build_provider(config: &ResolvedConfig) -> Result<Box<dyn LlmProvider>> {
-    match config.provider {
-        ProviderKind::OpenAi => Ok(Box::new(OpenAiProvider::new(
-            config
-                .api_key
-                .clone()
-                .ok_or_else(|| FagentError::Config("missing OpenAI API key".into()))?,
-        ))),
+    provider_client(
+        &config.provider,
+        config.api_key.clone(),
+        &config.ollama_base_url,
+    )
+}
+
+fn provider_client(
+    provider: &ProviderKind,
+    api_key: Option<String>,
+    ollama_base_url: &str,
+) -> Result<Box<dyn LlmProvider>> {
+    match provider {
+        ProviderKind::OpenAi => {
+            Ok(Box::new(OpenAiProvider::new(api_key.ok_or_else(|| {
+                FagentError::Config("missing OpenAI API key".into())
+            })?)))
+        }
         ProviderKind::Groq => Ok(Box::new(OpenAiProvider::new_groq(
-            config
-                .api_key
-                .clone()
-                .ok_or_else(|| FagentError::Config("missing Groq API key".into()))?,
+            api_key.ok_or_else(|| FagentError::Config("missing Groq API key".into()))?,
         ))),
         ProviderKind::Anthropic => Ok(Box::new(AnthropicProvider::new(
-            config
-                .api_key
-                .clone()
-                .ok_or_else(|| FagentError::Config("missing Anthropic API key".into()))?,
+            api_key.ok_or_else(|| FagentError::Config("missing Anthropic API key".into()))?,
         ))),
-        ProviderKind::Gemini => Ok(Box::new(GeminiProvider::new(
-            config
-                .api_key
-                .clone()
-                .ok_or_else(|| FagentError::Config("missing Gemini API key".into()))?,
-        ))),
-        ProviderKind::Ollama => Ok(Box::new(OllamaProvider::new(
-            config.ollama_base_url.clone(),
-        ))),
+        ProviderKind::Gemini => {
+            Ok(Box::new(GeminiProvider::new(api_key.ok_or_else(|| {
+                FagentError::Config("missing Gemini API key".into())
+            })?)))
+        }
+        ProviderKind::Ollama => Ok(Box::new(OllamaProvider::new(ollama_base_url.to_owned()))),
     }
 }
 
@@ -306,11 +324,10 @@ pub fn extract_text_from_content_array(value: &serde_json::Value) -> Option<Stri
 }
 
 pub(crate) fn map_http_error(stage: &str, error: reqwest::Error) -> FagentError {
-    let category = if error.is_timeout() {
-        "timeout"
-    } else if error.is_connect() {
-        "connect"
-    } else if error.is_request() {
+    if error.is_timeout() || error.is_connect() {
+        return FagentError::ProviderTransport(stage.into());
+    }
+    let category = if error.is_request() {
         "request"
     } else if error.is_status() {
         "status"
@@ -332,11 +349,111 @@ pub(crate) fn map_http_error(stage: &str, error: reqwest::Error) -> FagentError 
     ))
 }
 
+pub(crate) async fn check_status(
+    stage: &str,
+    mut response: reqwest::Response,
+) -> Result<reqwest::Response> {
+    if response.status().is_success() {
+        return Ok(response);
+    }
+    let status = response.status().as_u16();
+    let mut retry_after = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+        .map(std::time::Duration::from_secs);
+    if stage == "Gemini" && matches!(status, 400 | 403 | 429 | 503) {
+        let mut body = Vec::new();
+        while let Ok(Some(chunk)) = response.chunk().await {
+            if body.len() + chunk.len() > 16_384 {
+                break;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&body) {
+            if matches!(status, 400 | 403)
+                && body
+                    .pointer("/error/details")
+                    .and_then(|details| details.as_array())
+                    .is_some_and(|details| {
+                        details.iter().any(|detail| {
+                            matches!(
+                                detail.get("reason").and_then(|v| v.as_str()),
+                                Some("API_KEY_INVALID" | "API_KEY_EXPIRED")
+                            )
+                        })
+                    })
+            {
+                return Err(FagentError::ProviderCredentials(stage.into()));
+            }
+            retry_after = retry_after.max(gemini_retry_delay(&body));
+        }
+    }
+    Err(FagentError::ProviderStatus {
+        stage: stage.into(),
+        status,
+        retry_after,
+    })
+}
+
+fn gemini_retry_delay(body: &serde_json::Value) -> Option<std::time::Duration> {
+    let details = body.pointer("/error/details")?.as_array()?;
+    let retry = details.iter().find_map(|detail| {
+        let seconds = detail
+            .get("retryDelay")?
+            .as_str()?
+            .strip_suffix('s')?
+            .parse()
+            .ok()?;
+        std::time::Duration::try_from_secs_f64(seconds).ok()
+    });
+    let daily_quota = details
+        .iter()
+        .filter_map(|detail| detail.get("violations")?.as_array())
+        .flatten()
+        .filter_map(|violation| violation.get("quotaId")?.as_str())
+        .any(|id| id.to_ascii_lowercase().contains("perday"));
+    if daily_quota {
+        return retry.max(Some(std::time::Duration::from_secs(86_400)));
+    }
+    retry
+}
+
+pub(crate) fn http_client() -> reqwest::Client {
+    use std::time::Duration;
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(45))
+        .build()
+        .expect("default HTTP client")
+}
+
 #[cfg(test)]
 mod tests {
     use crate::plan::ActionKind;
 
     use super::parse_plan_response;
+
+    #[test]
+    fn gemini_uses_retry_info_and_cools_down_longer_on_daily_limits() {
+        use std::time::Duration;
+
+        let retry = serde_json::json!({"error":{"details":[{"retryDelay":"8.5s"}]}});
+        assert_eq!(
+            super::gemini_retry_delay(&retry),
+            Some(Duration::from_millis(8500))
+        );
+
+        let daily = serde_json::json!({"error":{"details":[
+            {"retryDelay":"8.5s"},
+            {"violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}
+        ]}});
+        assert_eq!(
+            super::gemini_retry_delay(&daily),
+            Some(Duration::from_secs(86_400))
+        );
+    }
 
     #[test]
     fn parses_json_code_fence() {

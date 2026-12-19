@@ -131,6 +131,7 @@ pub struct ExecutedActionRecord {
 #[derive(Debug, Clone)]
 pub struct ExecutionReport {
     pub completed: Vec<String>,
+    pub records: Vec<ExecutedActionRecord>,
     pub failed: Option<ExecutionFailure>,
     pub pending: Vec<String>,
     pub rollback: Option<RollbackReport>,
@@ -160,7 +161,7 @@ impl Executor {
 
     pub async fn run_with_recovery<H>(&self, plan: &ValidatedPlan, handler: &H) -> ExecutionReport
     where
-        H: ExecutionRecoveryHandler,
+        H: ExecutionRecoveryHandler + ?Sized,
     {
         let mut completed_records = Vec::new();
         let mut completed_ids = Vec::new();
@@ -215,6 +216,7 @@ impl Executor {
                                 self.rollback_records(&completed_records, handler).await;
                             return ExecutionReport {
                                 completed: completed_ids,
+                                records: completed_records,
                                 failed: Some(ExecutionFailure {
                                     action_id: action.id.clone(),
                                     message: error_message,
@@ -230,6 +232,7 @@ impl Executor {
                         RecoveryDecision::Abort => {
                             return ExecutionReport {
                                 completed: completed_ids,
+                                records: completed_records,
                                 failed: Some(ExecutionFailure {
                                     action_id: action.id.clone(),
                                     message: error_message,
@@ -249,6 +252,7 @@ impl Executor {
 
         ExecutionReport {
             completed: completed_ids,
+            records: completed_records,
             failed: None,
             pending: Vec::new(),
             rollback: None,
@@ -267,7 +271,7 @@ impl Executor {
         handler: &H,
     ) -> RollbackReport
     where
-        H: ExecutionRecoveryHandler,
+        H: ExecutionRecoveryHandler + ?Sized,
     {
         let mut reports = Vec::new();
         let mut all_success = true;

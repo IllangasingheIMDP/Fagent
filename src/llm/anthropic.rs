@@ -18,7 +18,7 @@ pub struct AnthropicProvider {
 impl AnthropicProvider {
     pub fn new(api_key: String) -> Self {
         Self {
-            client: Client::new(),
+            client: crate::llm::http_client(),
             api_key,
         }
     }
@@ -45,10 +45,9 @@ impl LlmProvider for AnthropicProvider {
             .json(&payload)
             .send()
             .await
-            .map_err(|error| map_http_error("Anthropic request", error))?
-            .error_for_status()
-            .map_err(|error| map_http_error("Anthropic response status", error))?;
-        let value: serde_json::Value = response
+            .map_err(|error| map_http_error("Anthropic request", error))?;
+        let value: serde_json::Value = crate::llm::check_status("Anthropic", response)
+            .await?
             .json()
             .await
             .map_err(|error| map_http_error("Anthropic response decode", error))?;
@@ -68,9 +67,9 @@ impl LlmProvider for AnthropicProvider {
             .find(|m| m.role == "system")
             .map(|m| m.content.clone())
             .unwrap_or_default();
-        let messages=request.messages.iter().filter(|m|m.role!="system").map(|m|json!({"role":if m.role=="assistant"{"assistant"}else{"user"},"content":m.content})).collect::<Vec<_>>();
+        let messages=request.messages.iter().filter(|m|m.role!="system").map(|m|json!({"role":if m.role=="assistant"{"assistant"}else{"user"},"content":if m.role == "tool" { crate::llm::observation_text(m) } else { m.content.clone() }})).collect::<Vec<_>>();
         let payload = json!({"model":request.model,"max_tokens":1800,"system":system,"messages":messages,"tools":request.tools.iter().map(|t|json!({"name":t.name,"description":t.description,"input_schema":t.parameters})).collect::<Vec<_>>()});
-        let value: serde_json::Value = self
+        let response = self
             .client
             .post("https://api.anthropic.com/v1/messages")
             .header("x-api-key", &self.api_key)
@@ -78,9 +77,9 @@ impl LlmProvider for AnthropicProvider {
             .json(&payload)
             .send()
             .await
-            .map_err(|e| map_http_error("Anthropic request", e))?
-            .error_for_status()
-            .map_err(|e| map_http_error("Anthropic response status", e))?
+            .map_err(|e| map_http_error("Anthropic request", e))?;
+        let value: serde_json::Value = crate::llm::check_status("Anthropic", response)
+            .await?
             .json()
             .await
             .map_err(|e| map_http_error("Anthropic response decode", e))?;

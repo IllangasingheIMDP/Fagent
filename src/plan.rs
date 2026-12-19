@@ -133,6 +133,9 @@ pub fn validate_plan(plan: ExecutionPlan, policy: &WorkspacePolicy) -> Result<Va
                 validate_delete(action, policy, &mut available, &mut removed)?
             }
         };
+        if let Some(source) = &validated.source {
+            policy.check_config_outside(source)?;
+        }
         validated_actions.push(validated);
     }
 

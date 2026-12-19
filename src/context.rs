@@ -126,6 +126,11 @@ fn infer_hint(path: &Path) -> Option<String> {
 }
 
 impl DirectoryContext {
+    pub(crate) fn into_prompt_json(mut self, max_bytes: usize) -> Result<String> {
+        self.truncate_json(max_bytes)?;
+        self.to_compact_json()
+    }
+
     pub fn to_compact_json(&self) -> Result<String> {
         serde_json::to_string(self).map_err(Into::into)
     }
@@ -136,7 +141,11 @@ impl DirectoryContext {
             self.truncated = true;
         }
 
-        while serde_json::to_vec(self)?.len() > MAX_JSON_BYTES && !self.entries.is_empty() {
+        self.truncate_json(MAX_JSON_BYTES)
+    }
+
+    fn truncate_json(&mut self, max_bytes: usize) -> Result<()> {
+        while serde_json::to_vec(self)?.len() > max_bytes && !self.entries.is_empty() {
             self.entries.pop();
             self.truncated = true;
         }

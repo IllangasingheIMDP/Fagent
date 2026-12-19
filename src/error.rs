@@ -10,6 +10,16 @@ pub enum FagentError {
     Execution(String),
     #[error("provider error: {0}")]
     Provider(String),
+    #[error("provider error: {stage} returned HTTP {status}")]
+    ProviderStatus {
+        stage: String,
+        status: u16,
+        retry_after: Option<std::time::Duration>,
+    },
+    #[error("provider error: {0} rejected its API credentials")]
+    ProviderCredentials(String),
+    #[error("provider error: {0} timed out or could not connect")]
+    ProviderTransport(String),
     #[error("prompt cancelled")]
     PromptCancelled,
     #[error(transparent)]
@@ -24,6 +34,15 @@ pub enum FagentError {
     Keyring(#[from] keyring::Error),
     #[error(transparent)]
     Join(#[from] tokio::task::JoinError),
+}
+
+impl FagentError {
+    pub(crate) fn credentials_rejected(&self) -> bool {
+        matches!(
+            self,
+            Self::ProviderCredentials(_) | Self::ProviderStatus { status: 401, .. }
+        )
+    }
 }
 
 impl From<inquire::error::InquireError> for FagentError {

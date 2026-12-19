@@ -2,10 +2,10 @@ use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
 use fagent::cli::{Cli, Command};
-use fagent::config::{self, ResolvedConfig};
+use fagent::config;
 use fagent::context;
 use fagent::executor::Executor;
-use fagent::llm::{self, PlanRequest};
+use fagent::llm::{self, LlmProvider, PlanRequest};
 use fagent::plan;
 use fagent::security::WorkspacePolicy;
 use fagent::ui::{self, ReviewChoice};
@@ -35,14 +35,21 @@ async fn run() -> Result<()> {
         .instruction
         .clone()
         .ok_or_else(|| FagentError::Validation("an instruction is required".into()))?;
-    let runtime = config::resolve_runtime(cli.provider.clone(), cli.model.clone())?;
+    let (provider, model, catalog_path) = llm::build_routed_provider(
+        cli.provider,
+        cli.model,
+        cli.llm_config.as_deref(),
+        &cli.fallback_model,
+    )?;
     let workspace_root = std::env::current_dir()?;
-    let policy = WorkspacePolicy::new(workspace_root, cli.allow_global, cli.permanent_delete)?;
+    let mut policy = WorkspacePolicy::new(workspace_root, cli.allow_global, cli.permanent_delete)?;
+    if let Some(path) = catalog_path {
+        policy.protect_llm_config(&path)?;
+    }
 
     if cli.agent {
-        let model = runtime.model.clone();
         let mut agent = fagent::agent::Agent::new(
-            llm::build_provider(&runtime)?,
+            provider,
             instruction,
             policy,
             model,
@@ -51,12 +58,20 @@ async fn run() -> Result<()> {
                 max_tool_retries: 1,
             },
         );
+        agent.inspect_workspace(cli.scan_depth)?;
         agent
             .run(&ui::InteractiveAgentUi::new(cli.approval_mode))
             .await?;
         Ok(())
     } else {
-        run_instruction_loop(instruction, cli.scan_depth, runtime, policy).await
+        run_instruction_loop(
+            instruction,
+            cli.scan_depth,
+            provider.as_ref(),
+            model,
+            policy,
+        )
+        .await
     }
 }
 
@@ -89,17 +104,17 @@ fn init_tracing(verbose: bool) -> Result<()> {
 async fn run_instruction_loop(
     mut instruction: String,
     scan_depth: usize,
-    runtime: ResolvedConfig,
+    provider: &dyn LlmProvider,
+    model: String,
     policy: WorkspacePolicy,
 ) -> Result<()> {
-    let provider = llm::build_provider(&runtime)?;
     let executor = Executor::new(policy.clone());
 
     loop {
         let context = context::scan_workspace(policy.root(), scan_depth)?;
         let request = PlanRequest::new(
             instruction.clone(),
-            runtime.model.clone(),
+            model.clone(),
             policy.root().display().to_string(),
             scan_depth,
             context.to_compact_json()?,

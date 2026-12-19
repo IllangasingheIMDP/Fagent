@@ -23,6 +23,14 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub model: Option<String>,
 
+    /// Override the LLM config beside the executable with a YAML or JSON file.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub llm_config: Option<std::path::PathBuf>,
+
+    /// Try an additional provider and model, such as groq:openai/gpt-oss-20b.
+    #[arg(long, global = true, value_name = "PROVIDER:MODEL")]
+    pub fallback_model: Vec<String>,
+
     #[arg(long, global = true, default_value_t = 1)]
     pub scan_depth: usize,
 

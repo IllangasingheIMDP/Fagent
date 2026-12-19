@@ -77,11 +77,64 @@ Typical use cases:
 - Ollama
 
 Default models:
+
 - OpenAI: `gpt-4.1-mini`
 - Groq: `openai/gpt-oss-120b`
 - Anthropic: `claude-3-7-sonnet-latest`
 - Gemini: `gemini-3.5-flash-lite`
 - Ollama: `llama3.1:8b`
+
+## Staged Agent and Model Fallback
+
+Use `--agent` to start with a compact workspace snapshot, group read-only
+inspection calls, and approve filesystem changes one stage at a time. If an
+approved final stage succeeds, Fagent finishes without another model call.
+Failed stages offer the existing retry, rollback, or abort choices.
+
+Copy [fagent.example.yaml](fagent.example.yaml) to `fagent.yaml` beside
+`fagent.exe` and fill in the keys you want to use. Add that directory to
+`PATH`, then run Fagent from the directory you want it to work on.
+
+```powershell
+fagent --agent "Organize reports by year"
+fagent --agent --provider groq "Organize reports by year"
+```
+
+Fagent finds the YAML file relative to its executable. The workspace is the
+directory you ran it from. The YAML puts credentials under
+`providers.<provider>.api_keys` and model details under `models.<provider>`.
+Each key list is tried in order after the provider's environment variable.
+Blank and unfilled placeholder keys are ignored. The OS keychain is used if
+neither the environment nor the YAML supplies any keys for that provider.
+Keys switch when the provider rejects a credential. Rate limits and overload
+trigger model fallback.
+
+The populated YAML contains plaintext credentials. Keep it private and use
+the example file when sharing settings. The active configuration is excluded
+from Fagent's file operations.
+
+Use `--llm-config <PATH>` to override the sibling file with another YAML or
+legacy JSON config. Without a sibling YAML or override, Fagent can still load
+`llm.local.json` next to the user-level `config.toml`. Legacy JSON uses
+`providers.<provider>.models`. Use `category: "chat"` for text models that
+support native tool calls. Set `tpm_basis: "input"` for input-only token quotas.
+
+Fagent checks credentials for each configured provider and skips unconfigured
+providers. An explicitly selected model comes first, followed by any repeated
+`--fallback-model PROVIDER:MODEL` options and the catalog. Within the catalog,
+models from the selected provider come first. Selecting another provider
+authorizes it to receive the same workspace context and conversation when
+fallback is needed.
+
+Local request counts and approximate token budgets are tracked per model for
+the current CLI run. Daily estimates use a rolling 24-hour window. Missing or
+`null` limits are unknown, so Fagent relies on the provider's response for
+them. Rate limits, overload such as HTTP 503, timeouts, and unavailable models
+can move the request to another eligible route. Fagent honors provider retry
+delays and stays with a working fallback to avoid repeatedly probing a failed
+model. A catalog is a routing input. Actual limits come from the
+[Gemini project](https://aistudio.google.com/docs/rate-limits) or
+[Groq organization](https://console.groq.com/docs/rate-limits).
 
 ## Requirements
 
@@ -167,6 +220,11 @@ Options:
 - `--provider <openai|groq|anthropic|gemini|ollama>`
 - `--model <MODEL>`
 - `--scan-depth <N>` (default: `1`)
+- `--agent` enables the staged workflow
+- `--max-turns <N>` limits agent model turns (default: `30`)
+- `--approval-mode <auto|per-tool|per-session|per-risky-tool>` controls stage approval. Every mode except `auto` reviews each stage.
+- `--llm-config <PATH>` overrides the executable's YAML config with YAML or JSON
+- `--fallback-model <PROVIDER:MODEL>` adds a fallback candidate and can be repeated
 - `--allow-global`
 - `--permanent-delete`
 - `-v, --verbose`

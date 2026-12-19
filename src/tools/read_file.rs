@@ -27,13 +27,20 @@ impl Tool for ReadFileTool {
             Ok(p) => p,
             Err(e) => return ToolResult::error(e.to_string()),
         };
-        let mut f = match tokio::fs::File::open(&path).await {
+        let file = match tokio::fs::File::open(&path).await {
             Ok(f) => f,
             Err(e) => return ToolResult::error(e.to_string()),
         };
-        let mut buf = vec![0; max];
-        match f.read(&mut buf).await {
-            Ok(n) => ToolResult::ok(String::from_utf8_lossy(&buf[..n]).to_string()),
+        let mut buf = Vec::new();
+        match file.take(max as u64 + 1).read_to_end(&mut buf).await {
+            Ok(n) => {
+                buf.truncate(max);
+                let mut output = String::from_utf8_lossy(&buf).into_owned();
+                if n > max {
+                    output.push_str("\n[output truncated]");
+                }
+                ToolResult::ok(output)
+            }
             Err(e) => ToolResult::error(e.to_string()),
         }
     }

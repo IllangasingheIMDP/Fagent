@@ -19,6 +19,7 @@ const SERVICE_NAME: &str = "fagent";
 #[derive(Debug, Clone, Serialize, Deserialize, ValueEnum, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderKind {
+    #[value(name = "openai", alias = "open-ai")]
     OpenAi,
     Groq,
     Anthropic,
@@ -144,7 +145,7 @@ fn api_key_prompt() -> Password<'static> {
         .without_confirmation()
 }
 
-fn resolve_provider_model(
+pub(crate) fn resolve_provider_model(
     cli_provider: Option<ProviderKind>,
     cli_model: Option<String>,
     config: &FileConfig,
@@ -259,7 +260,7 @@ fn store_api_key(provider: &ProviderKind, api_key: &str) -> Result<()> {
     Ok(())
 }
 
-fn read_api_key(provider: &ProviderKind) -> Result<Option<String>> {
+pub(crate) fn read_api_key(provider: &ProviderKind) -> Result<Option<String>> {
     if let Some(var_name) = provider.env_var() {
         if let Ok(value) = env::var(var_name) {
             if !value.trim().is_empty() {

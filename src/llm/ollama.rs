@@ -18,7 +18,7 @@ pub struct OllamaProvider {
 impl OllamaProvider {
     pub fn new(base_url: String) -> Self {
         Self {
-            client: Client::new(),
+            client: crate::llm::http_client(),
             base_url: base_url.trim_end_matches('/').to_string(),
         }
     }
@@ -44,10 +44,9 @@ impl LlmProvider for OllamaProvider {
             .json(&payload)
             .send()
             .await
-            .map_err(|error| map_http_error("Ollama request", error))?
-            .error_for_status()
-            .map_err(|error| map_http_error("Ollama response status", error))?;
-        let value: serde_json::Value = response
+            .map_err(|error| map_http_error("Ollama request", error))?;
+        let value: serde_json::Value = crate::llm::check_status("Ollama", response)
+            .await?
             .json()
             .await
             .map_err(|error| map_http_error("Ollama response decode", error))?;
@@ -63,15 +62,15 @@ impl LlmProvider for OllamaProvider {
     }
     async fn call(&self, request: &crate::llm::AgentRequest) -> Result<crate::llm::LlmResponse> {
         let payload = json!({"model":request.model,"stream":false,"messages":crate::llm::openai_messages(&request.messages),"tools":request.tools.iter().map(|t|json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.parameters}})).collect::<Vec<_>>()});
-        let value: serde_json::Value = self
+        let response = self
             .client
             .post(format!("{}/api/chat", self.base_url))
             .json(&payload)
             .send()
             .await
-            .map_err(|e| map_http_error("Ollama request", e))?
-            .error_for_status()
-            .map_err(|e| map_http_error("Ollama response status", e))?
+            .map_err(|e| map_http_error("Ollama request", e))?;
+        let value: serde_json::Value = crate::llm::check_status("Ollama", response)
+            .await?
             .json()
             .await
             .map_err(|e| map_http_error("Ollama response decode", e))?;

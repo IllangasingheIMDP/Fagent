@@ -1,0 +1,68 @@
+# Copy this file beside fagent.exe as fagent.yaml.
+# Replace any number of placeholders. Unfilled placeholders are ignored.
+default_provider: gemini
+
+providers:
+  gemini:
+    api_keys:
+      - "REPLACE_WITH_GEMINI_API_KEY_1"
+      - "REPLACE_WITH_GEMINI_API_KEY_2"
+    quota_scope: project
+    tpm_basis: input
+    rpd_reset_timezone: America/Los_Angeles
+    rpd_reset_local_time: "00:00"
+    quota_dashboard: https://aistudio.google.com/rate-limit
+    rate_limits_source: https://aistudio.google.com/docs/rate-limits
+    pricing_source: https://aistudio.google.com/docs/pricing
+
+  groq:
+    api_keys:
+      - "REPLACE_WITH_GROQ_API_KEY_1"
+      - "REPLACE_WITH_GROQ_API_KEY_2"
+    quota_scope: organization
+    tpm_basis: combined
+    quota_dashboard: https://console.groq.com/settings/limits
+    rate_limits_source: https://console.groq.com/docs/rate-limits
+
+  # Optional provider entries
+  # openai:
+  #   api_keys:
+  #     - "REPLACE_WITH_OPENAI_API_KEY"
+  # anthropic:
+  #   api_keys:
+  #     - "REPLACE_WITH_ANTHROPIC_API_KEY"
+  # ollama:
+  #   base_url: http://127.0.0.1:11434
+
+# Order each provider's chat models by preference. Use null for unknown quotas.
+models:
+  gemini:
+    - model_id: gemini-4-hydrogen
+      category: chat
+      rate_limits: {rpm: 5, tpm: 250000, rpd: 20, tpd: null}
+      quota_status: reported_project_quota
+      token_limits:
+        max_input_tokens: null
+        max_output_tokens: 65536
+        combined_context_window_tokens: 1048576
+        max_output_tokens_long_decode: 1048576
+      quota_source: https://discuss.ai.google.dev/t/bug-polling-get-interactions-id-wrongly-counts-against-model-rpm-rpd-limits/212080
+      model_source: https://aistudio.google.com/docs/models/gemini-4-hydrogen
+      observed_on: "2026-12-10"
+
+    - model_id: gemini-3.8-flash
+      category: chat
+      rate_limits: {rpm: 5, tpm: 250000, rpd: 20, tpd: null}
+      quota_status: reported_project_quota
+
+  groq:
+    # Fill in the numbers from your organization's Limits dashboard.
+    - model_id: openai/gpt-oss-120b
+      category: chat
+      rate_limits: {rpm: null, tpm: null, rpd: null, tpd: null}
+      quota_status: dashboard_required
+
+    - model_id: openai/gpt-oss-20b
+      category: chat
+      rate_limits: {rpm: null, tpm: null, rpd: null, tpd: null}
+      quota_status: dashboard_required

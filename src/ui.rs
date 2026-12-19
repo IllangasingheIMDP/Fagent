@@ -24,6 +24,10 @@ pub trait AgentUi: Send + Sync {
     fn prompt_user(&self) -> Result<String>;
     fn print_turn_header(&self, turn_index: usize);
     fn print_message(&self, text: &str);
+    fn recovery_handler(&self) -> &dyn ExecutionRecoveryHandler {
+        &crate::executor::NonInteractiveRecoveryHandler
+    }
+    fn print_stage_report(&self, _report: &crate::executor::ExecutionReport) {}
 }
 #[derive(Debug, Clone)]
 pub struct InteractiveAgentUi {
@@ -50,10 +54,11 @@ impl AgentUi for InteractiveAgentUi {
         );
         print_action_warnings(plan);
         let answer = Text::new("Approve this stage? [y/N]").prompt()?;
-        Ok(matches!(
+        let approved = matches!(
             answer.to_ascii_lowercase().as_str(),
             "y" | "yes" | "a" | "all"
-        ))
+        );
+        Ok(approved && confirm_risky_deletes(plan)?)
     }
     fn print_tool_result(&self, name: &str, result: &ToolResult) {
         println!("{name}: {}", result.output)
@@ -72,6 +77,15 @@ impl AgentUi for InteractiveAgentUi {
     }
     fn print_message(&self, text: &str) {
         println!("{text}")
+    }
+    fn recovery_handler(&self) -> &dyn ExecutionRecoveryHandler {
+        &InteractiveRecoveryHandler
+    }
+    fn print_stage_report(&self, report: &crate::executor::ExecutionReport) {
+        print_execution_report(report);
+        if let Some(rollback) = &report.rollback {
+            print_rollback_summary(rollback);
+        }
     }
 }
 

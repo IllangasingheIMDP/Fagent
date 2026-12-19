@@ -6,6 +6,7 @@ use crate::{FagentError, Result};
 pub struct WorkspacePolicy {
     root: PathBuf,
     canonical_root: PathBuf,
+    llm_config: Option<PathBuf>,
     pub allow_global: bool,
     pub permanent_delete: bool,
 }
@@ -16,6 +17,7 @@ impl WorkspacePolicy {
         Ok(Self {
             root,
             canonical_root,
+            llm_config: None,
             allow_global,
             permanent_delete,
         })
@@ -23,6 +25,24 @@ impl WorkspacePolicy {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn protect_llm_config(&mut self, path: &Path) -> Result<()> {
+        self.llm_config = Some(dunce::canonicalize(path)?);
+        Ok(())
+    }
+
+    pub(crate) fn check_config_outside(&self, source: &Path) -> Result<()> {
+        if self
+            .llm_config
+            .as_ref()
+            .is_some_and(|config| path_starts_with(config, source))
+        {
+            return Err(FagentError::Validation(
+                "an action cannot process a source containing the active LLM config".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn is_within_workspace(&self, path: &Path) -> bool {
@@ -46,6 +66,13 @@ impl WorkspacePolicy {
             return Err(FagentError::Validation(format!(
                 "path escapes the workspace jail: {raw}"
             )));
+        }
+        if self.llm_config.as_ref().is_some_and(|config| {
+            path_starts_with(config, &resolved) && path_starts_with(&resolved, config)
+        }) {
+            return Err(FagentError::Validation(
+                "the active LLM config is private".into(),
+            ));
         }
 
         Ok(resolved)
@@ -193,6 +220,22 @@ mod tests {
     use tempfile::tempdir;
 
     use super::WorkspacePolicy;
+
+    #[test]
+    fn active_llm_config_is_excluded_from_file_operations() {
+        let temp = tempdir().unwrap();
+        let config = temp.path().join("fagent.yaml");
+        fs::write(&config, "example").unwrap();
+        let mut policy = WorkspacePolicy::new(temp.path().to_path_buf(), true, false).unwrap();
+        policy.protect_llm_config(&config).unwrap();
+        assert!(policy.resolve_path("fagent.yaml").is_err());
+        assert!(
+            policy
+                .check_config_outside(&policy.resolve_path(".").unwrap())
+                .is_err()
+        );
+        assert!(policy.resolve_path("notes.txt").is_ok());
+    }
 
     #[test]
     fn traversal_is_blocked() {

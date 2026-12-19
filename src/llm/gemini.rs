@@ -19,7 +19,7 @@ pub struct GeminiProvider {
 impl GeminiProvider {
     pub fn new(api_key: String) -> Self {
         Self {
-            client: Client::new(),
+            client: crate::llm::http_client(),
             api_key,
         }
     }
@@ -47,7 +47,6 @@ impl LlmProvider for GeminiProvider {
         });
 
         info!(model = %request.model, endpoint = %endpoint, "sending Gemini request");
-        info!(payload = %payload, "Gemini request payload");
 
         let response = self
             .client
@@ -56,14 +55,13 @@ impl LlmProvider for GeminiProvider {
             .json(&payload)
             .send()
             .await
-            .map_err(|error| map_http_error("Gemini request", error))?
-            .error_for_status()
-            .map_err(|error| map_http_error("Gemini response status", error))?;
-        let value: serde_json::Value = response
+            .map_err(|error| map_http_error("Gemini request", error))?;
+        let value: serde_json::Value = crate::llm::check_status("Gemini", response)
+            .await?
             .json()
             .await
             .map_err(|error| map_http_error("Gemini response decode", error))?;
-        info!(response = %value, "Gemini raw response");
+
         let content = value
             .get("candidates")
             .and_then(|candidates| candidates.get(0))
@@ -76,8 +74,6 @@ impl LlmProvider for GeminiProvider {
                 FagentError::Provider("Gemini response did not include text content".into())
             })?;
 
-        info!(content = %content, "Gemini extracted response content");
-
         parse_plan_response(content)
     }
     async fn call(&self, request: &crate::llm::AgentRequest) -> Result<crate::llm::LlmResponse> {
@@ -85,7 +81,7 @@ impl LlmProvider for GeminiProvider {
             "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
             request.model
         );
-        let contents=request.messages.iter().filter(|m|m.role!="system").map(|m|json!({"role":if m.role=="assistant"{"model"}else{"user"},"parts":[{"text":m.content}]})).collect::<Vec<_>>();
+        let contents=request.messages.iter().filter(|m|m.role!="system").map(|m|json!({"role":if m.role=="assistant"{"model"}else{"user"},"parts":[{"text":if m.role == "tool" { crate::llm::observation_text(m) } else { m.content.clone() }}]})).collect::<Vec<_>>();
         let system = request
             .messages
             .iter()
@@ -93,16 +89,16 @@ impl LlmProvider for GeminiProvider {
             .map(|m| m.content.clone())
             .unwrap_or_default();
         let payload = json!({"systemInstruction":{"parts":[{"text":system}]},"contents":contents,"tools":[{"functionDeclarations":request.tools.iter().map(|t|json!({"name":t.name,"description":t.description,"parameters":t.parameters})).collect::<Vec<_>>()}]});
-        let value: serde_json::Value = self
+        let response = self
             .client
             .post(endpoint)
             .header("x-goog-api-key", &self.api_key)
             .json(&payload)
             .send()
             .await
-            .map_err(|e| map_http_error("Gemini request", e))?
-            .error_for_status()
-            .map_err(|e| map_http_error("Gemini response status", e))?
+            .map_err(|e| map_http_error("Gemini request", e))?;
+        let value: serde_json::Value = crate::llm::check_status("Gemini", response)
+            .await?
             .json()
             .await
             .map_err(|e| map_http_error("Gemini response decode", e))?;
@@ -112,18 +108,22 @@ impl LlmProvider for GeminiProvider {
             .ok_or_else(|| {
                 FagentError::Provider("Gemini response did not include content".into())
             })?;
-        if let Some(fc) = parts.iter().find_map(|p| p.get("functionCall")) {
-            return Ok(crate::llm::LlmResponse::ToolCalls(vec![
-                crate::llm::ToolCallRequest {
-                    id: "tool-call".into(),
-                    name: fc
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .into(),
-                    params: fc.get("args").cloned().unwrap_or_else(|| json!({})),
-                },
-            ]));
+        let calls = parts
+            .iter()
+            .filter_map(|part| part.get("functionCall"))
+            .enumerate()
+            .map(|(index, call)| crate::llm::ToolCallRequest {
+                id: format!("gemini-{index}"),
+                name: call
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .into(),
+                params: call.get("args").cloned().unwrap_or_else(|| json!({})),
+            })
+            .collect::<Vec<_>>();
+        if !calls.is_empty() {
+            return Ok(crate::llm::LlmResponse::ToolCalls(calls));
         }
         Ok(crate::llm::LlmResponse::Message(
             parts

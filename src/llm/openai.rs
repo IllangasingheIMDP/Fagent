@@ -20,7 +20,7 @@ pub struct OpenAiProvider {
 impl OpenAiProvider {
     pub fn new(api_key: String) -> Self {
         Self {
-            client: Client::new(),
+            client: crate::llm::http_client(),
             api_key,
             endpoint: "https://api.openai.com/v1/chat/completions".into(),
             provider_name: "OpenAI",
@@ -29,7 +29,7 @@ impl OpenAiProvider {
 
     pub fn new_groq(api_key: String) -> Self {
         Self {
-            client: Client::new(),
+            client: crate::llm::http_client(),
             api_key,
             endpoint: "https://api.groq.com/openai/v1/chat/completions".into(),
             provider_name: "Groq",
@@ -38,31 +38,6 @@ impl OpenAiProvider {
 
     fn http_error(&self, stage: &str, error: reqwest::Error) -> FagentError {
         map_http_error(&format!("{} {stage}", self.provider_name), error)
-    }
-
-    fn messages(&self, request: &crate::llm::AgentRequest) -> Vec<serde_json::Value> {
-        if self.provider_name == "Groq" {
-            // Memory stores tool calls as assistant text, without protocol call IDs.
-            // Send observations as user messages so Groq receives valid history.
-            request
-                .messages
-                .iter()
-                .map(|message| {
-                    if message.role == "tool" {
-                        json!({"role": "user", "content": format!(
-                            "Tool result for {} (is_error={}):\n{}",
-                            message.tool_name.as_deref().unwrap_or("tool"),
-                            message.is_error,
-                            message.content
-                        )})
-                    } else {
-                        json!({"role": message.role, "content": message.content})
-                    }
-                })
-                .collect()
-        } else {
-            crate::llm::openai_messages(&request.messages)
-        }
     }
 }
 
@@ -86,10 +61,9 @@ impl LlmProvider for OpenAiProvider {
             .json(&payload)
             .send()
             .await
-            .map_err(|error| self.http_error("request", error))?
-            .error_for_status()
-            .map_err(|error| self.http_error("response status", error))?;
-        let value: serde_json::Value = response
+            .map_err(|error| self.http_error("request", error))?;
+        let value: serde_json::Value = crate::llm::check_status(self.provider_name, response)
+            .await?
             .json()
             .await
             .map_err(|error| self.http_error("response decode", error))?;
@@ -109,17 +83,17 @@ impl LlmProvider for OpenAiProvider {
         parse_plan_response(content)
     }
     async fn call(&self, request: &crate::llm::AgentRequest) -> Result<crate::llm::LlmResponse> {
-        let payload = json!({"model":request.model,"temperature":0,"messages":self.messages(request),"tools":request.tools.iter().map(|t|json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.parameters}})).collect::<Vec<_>>()});
-        let value: serde_json::Value = self
+        let payload = json!({"model":request.model,"temperature":0,"messages":crate::llm::openai_messages(&request.messages),"tools":request.tools.iter().map(|t|json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.parameters}})).collect::<Vec<_>>()});
+        let response = self
             .client
             .post(&self.endpoint)
             .bearer_auth(&self.api_key)
             .json(&payload)
             .send()
             .await
-            .map_err(|e| self.http_error("request", e))?
-            .error_for_status()
-            .map_err(|e| self.http_error("response status", e))?
+            .map_err(|e| self.http_error("request", e))?;
+        let value: serde_json::Value = crate::llm::check_status(self.provider_name, response)
+            .await?
             .json()
             .await
             .map_err(|e| self.http_error("response decode", e))?;
@@ -137,6 +111,14 @@ mod tests {
 
     // Exercise HTTP serialization and response parsing without credentials or a live API.
     fn mock_response(
+        body: serde_json::Value,
+    ) -> (String, std::thread::JoinHandle<serde_json::Value>) {
+        mock_response_with_status("200 OK", "", body)
+    }
+
+    fn mock_response_with_status(
+        status: &'static str,
+        headers: &'static str,
         body: serde_json::Value,
     ) -> (String, std::thread::JoinHandle<serde_json::Value>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -173,10 +155,35 @@ mod tests {
             let payload =
                 serde_json::from_slice(&received[header_end..header_end + content_length]).unwrap();
             let body = body.to_string();
-            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            write!(stream, "HTTP/1.1 {status}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
             payload
         });
         (endpoint, handle)
+    }
+
+    #[tokio::test]
+    async fn groq_error_preserves_status_and_retry_after() {
+        let (endpoint, server) = mock_response_with_status(
+            "429 Too Many Requests",
+            "Retry-After: 74\r\n",
+            json!({"error": {"message": "rate limited"}}),
+        );
+        let mut provider = OpenAiProvider::new_groq("test-key".into());
+        provider.endpoint = endpoint;
+        let request = AgentRequest {
+            model: "test-model".into(),
+            messages: vec![],
+            tools: vec![],
+        };
+        assert!(matches!(
+            provider.call(&request).await,
+            Err(FagentError::ProviderStatus {
+                status: 429,
+                retry_after: Some(delay),
+                ..
+            }) if delay == Duration::from_secs(74)
+        ));
+        server.join().unwrap();
     }
 
     #[tokio::test]
